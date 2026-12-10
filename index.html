@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Warszawa na żywo</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+:root{--bg:#fff;--fg:#1a202c;--card:#fffffff0;--line:#cbd5e0}
+[data-theme=dark]{--bg:#1a202c;--fg:#e2e8f0;--card:#2d3748f0;--line:#4a5568}
+[data-theme=dark] .leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.9) contrast(.9)}
+html,body{height:100%;margin:0;font:14px system-ui,sans-serif;color:var(--fg);background:var(--bg)}
+#map{position:absolute;inset:0}
+#bar{position:absolute;z-index:1000;top:max(8px,env(safe-area-inset-top));left:8px;display:flex;gap:6px;flex-wrap:wrap;max-width:calc(100% - 70px)}
+button,input{font:inherit;color:var(--fg);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 10px}
+input{width:100%;box-sizing:border-box;margin:3px 0}
+#panel{position:absolute;z-index:1000;top:52px;right:8px;width:340px;max-height:calc(100% - 100px);overflow:auto;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;backdrop-filter:blur(6px)}
+#status{position:absolute;z-index:1000;bottom:max(8px,env(safe-area-inset-bottom));left:8px;background:var(--card);padding:3px 8px;border-radius:8px;font-size:12px}
+.row{display:flex;gap:4px;align-items:center}.row input[type=color]{width:42px;padding:0;height:32px}
+.chip{display:inline-block;background:var(--line);border-radius:12px;padding:2px 8px;margin:2px;cursor:pointer}
+.dot{display:inline-block;width:12px;height:12px;border-radius:50%;margin:0 6px}
+label{display:block;margin:4px 0}small{opacity:.7}h3{margin:0 0 8px}
+.v{color:#fff;font-weight:700;font-size:12px;text-align:center;border-radius:10px;line-height:18px;border:2px solid #fff;box-shadow:0 1px 3px #0008}
+.v.fav{border-color:#facc15;box-shadow:0 0 0 2px #facc15}
+@media(max-width:700px){#panel{top:auto;bottom:36px;left:8px;right:8px;width:auto;max-height:55%}}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="bar">
+  <button onclick="tab_('filter')">🔎 Filtr</button>
+  <button onclick="tab_('series')">🎨 Serie</button>
+  <button onclick="tab_('fav')">★ Ulubione</button>
+  <button onclick="tab_('over')">🧭 Linie</button>
+  <button onclick="tab_('sync')">☁ Sync</button>
+  <button id="th" onclick="cycleTheme()"></button>
+</div>
+<div id="panel" hidden></div>
+<div id="status">ładowanie…</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const lines = s => (s || '').split(/[,\s]+/).map(x => x.trim().toUpperCase()).filter(Boolean);
+const PAL = ['#e53e3e','#3182ce','#38a169','#d69e2e','#805ad5','#dd6b20','#319795','#d53f8c'];
+const KEY = 'wt-state';
+
+let S = Object.assign({series:[],favLines:[],favVeh:[],fSeries:[],fLines:'',onlyFav:false,overlay:'',theme:'auto',syncId:'',updated:0},
+  JSON.parse(localStorage[KEY] || '{}'));
+let tab = '', V = [], LD = null, pushT;
+
+/* ---------- stan, motyw, sync ---------- */
+function save(noTs) {
+  if (!noTs) S.updated = Date.now();
+  localStorage[KEY] = JSON.stringify(S);
+  applyTheme(); draw();
+  clearTimeout(pushT);
+  if (S.syncId && !noTs) pushT = setTimeout(push, 1500);
+}
+function applyTheme() {
+  const dark = S.theme === 'dark' || (S.theme === 'auto' && matchMedia('(prefers-color-scheme:dark)').matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  $('#th').textContent = {auto:'🌓 auto',dark:'🌙 ciemny',light:'☀ jasny'}[S.theme];
+}
+function cycleTheme() { S.theme = {auto:'dark',dark:'light',light:'auto'}[S.theme]; save(); }
+const body = () => JSON.stringify({...S, syncId: undefined});
+async function push() {
+  try { await fetch('/api/sync?id=' + S.syncId, {method:'PUT', body: body()}); } catch {}
+}
+async function pull() {
+  if (!S.syncId) return;
+  try {
+    const r = await (await fetch('/api/sync?id=' + S.syncId)).json();
+    if (r.updated > S.updated) { S = Object.assign(S, r, {syncId: S.syncId}); save(true); overlay(); render(); }
+    else if (r.updated < S.updated) push();
+  } catch {}
+}
+document.addEventListener('visibilitychange', () => !document.hidden && pull());
+
+/* ---------- mapa ---------- */
+const map = L.map('map', {zoomControl:false}).setView([52.2297, 21.0122], 12);
+L.control.zoom({position:'bottomright'}).addTo(map);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:19, attribution:'© OpenStreetMap'}).addTo(map);
+const OL = L.layerGroup().addTo(map), M = new Map();
+map.on('moveend', draw);
+
+function draw() {
+  const ss = S.series.map(s => ({...s, rg: (s.r || '').split(/[,\s]+/).filter(Boolean).map(x => { const [a,b] = x.split('-').map(Number); return [a, b ?? a]; })}));
+  const fl = lines(S.fLines), seen = new Set(), bd = map.getBounds().pad(.3);
+  for (const v of V) {
+    const num = parseInt(v.n), sr = ss.find(s => s.rg.some(([a,z]) => num >= a && num <= z));
+    const fav = S.favLines.includes(v.l.toUpperCase()) || S.favVeh.includes(v.n);
+    if (fl.length && !fl.includes(v.l.toUpperCase())) continue;
+    if (S.fSeries.length && !(sr && S.fSeries.includes(sr.id))) continue;
+    if (S.onlyFav && !fav) continue;
+    if (!bd.contains([v.y, v.x])) continue;
+    const key = v.k + v.n, color = sr ? sr.color : (v.k === 2 ? '#d69e2e' : '#2b6cb0');
+    const sig = `${v.l}|${color}|${fav}`;
+    let m = M.get(key);
+    if (!m) {
+      m = L.marker([v.y, v.x]).addTo(map);
+      m.on('click', () => m.bindPopup(m.html).openPopup());
+      M.set(key, m);
+    }
+    m.setLatLng([v.y, v.x]);
+    m.html = `<b>${esc(v.l)}</b> · pojazd ${esc(v.n)}<br>brygada ${esc(v.b)} · ${esc(v.t)}<br>${sr ? esc(sr.name) + '<br>' : ''}
+      <button onclick="togFav('favLines','${esc(v.l.toUpperCase())}')">★ linia</button>
+      <button onclick="togFav('favVeh','${esc(v.n)}')">★ pojazd</button>`;
+    if (m.sig !== sig) {
+      m.setIcon(L.divIcon({className:'', iconSize:[34,20], html:`<div class="v${fav ? ' fav' : ''}" style="background:${color}">${esc(v.l)}</div>`}));
+      m.sig = sig;
+    }
+    seen.add(key);
+  }
+  for (const [k, m] of M) if (!seen.has(k)) { m.remove(); M.delete(k); }
+}
+
+async function load() {
+  try {
+    V = await (await fetch('/api/vehicles')).json();
+    $('#status').textContent = `${new Date().toLocaleTimeString('pl')} · ${V.length} pojazdów`;
+    draw();
+  } catch { $('#status').textContent = 'brak połączenia'; }
+}
+
+async function overlay() {
+  OL.clearLayers();
+  const ls = lines(S.overlay);
+  if (!ls.length) return;
+  LD ??= await (await fetch('/data/lines.json')).json();
+  ls.forEach((l, i) => (LD[l] || []).forEach(p => L.polyline(p, {color: PAL[i % PAL.length], weight:4, opacity:.8}).addTo(OL)));
+}
+
+/* ---------- panele ---------- */
+const tg = (k, id) => { const a = S[k], i = a.indexOf(id); i < 0 ? a.push(id) : a.splice(i, 1); save(); };
+const togFav = (k, x) => { tg(k, x); render(); };
+const rm = (k, x) => { tg(k, x); render(); };
+function addFav(e, k) {
+  if (e.key !== 'Enter') return;
+  lines(e.target.value).forEach(x => !S[k].includes(x) && S[k].push(x));
+  save(); render();
+}
+const chips = k => S[k].map(x => `<span class="chip" onclick="rm('${k}','${esc(x)}')">${esc(x)} ✕</span>`).join('') || '<small>brak</small>';
+function tab_(t) { tab = tab === t ? '' : t; render(); }
+
+function render() {
+  const p = $('#panel'); p.hidden = !tab; if (!tab) return;
+  const T = {
+    filter: () => `<h3>Filtr mapy</h3>
+      <label><input type="checkbox" style="width:auto" ${S.onlyFav ? 'checked' : ''} onchange="S.onlyFav=this.checked;save()"> tylko ulubione</label>
+      <p>Linie (puste = wszystkie)</p>
+      <input value="${esc(S.fLines)}" placeholder="np. 523, 175, 15" onchange="S.fLines=this.value;save()">
+      <p>Grupy (żadna = wszystkie)</p>
+      ${S.series.map(s => `<label><input type="checkbox" style="width:auto" ${S.fSeries.includes(s.id) ? 'checked' : ''} onchange="tg('fSeries','${s.id}')"><i class="dot" style="background:${s.color}"></i>${esc(s.name)}</label>`).join('') || '<small>Dodaj serie w zakładce Serie</small>'}`,
+    series: () => `<h3>Serie pojazdów</h3><small>Zakresy numerów taborowych, np. 1000-1099, 1500</small>
+      ${S.series.map((s, i) => `<div class="row"><input type="color" value="${s.color}" onchange="S.series[${i}].color=this.value;save()">
+        <input value="${esc(s.name)}" placeholder="nazwa" onchange="S.series[${i}].name=this.value;save()">
+        <input value="${esc(s.r)}" placeholder="zakresy" onchange="S.series[${i}].r=this.value;save()">
+        <button onclick="S.series.splice(${i},1);save();render()">✕</button></div>`).join('')}
+      <p><button onclick="S.series.push({id:''+Date.now(),name:'Nowa seria',color:'#e53e3e',r:''});save();render()">+ seria</button></p>`,
+    fav: () => `<h3>Ulubione</h3><p>Linie</p>${chips('favLines')}
+      <input placeholder="dodaj linię + Enter" onkeydown="addFav(event,'favLines')">
+      <p>Pojazdy (numery taborowe)</p>${chips('favVeh')}
+      <input placeholder="dodaj numer + Enter" onkeydown="addFav(event,'favVeh')">
+      <small>Ulubione mają żółtą obwódkę na mapie. Możesz też klikać ★ w dymku pojazdu.</small>`,
+    over: () => `<h3>Nakładanie linii</h3><small>Wpisz 2–3 lub więcej linii, żeby zobaczyć gdzie się przecinają.</small>
+      <input value="${esc(S.overlay)}" placeholder="np. 523, 175, 15" onchange="S.overlay=this.value;save();overlay();render()">
+      ${lines(S.overlay).map((l, i) => `<div><i class="dot" style="background:${PAL[i % PAL.length]}"></i>${esc(l)}${LD && !LD[l] ? ' <small>(brak trasy)</small>' : ''}</div>`).join('')}`,
+    sync: () => `<h3>Synchronizacja</h3>
+      <p>Kod: <b>${esc(S.syncId) || 'wyłączona'}</b></p>
+      <button onclick="S.syncId=crypto.randomUUID();save();push();render()">Utwórz nowy kod</button>
+      <p>Na drugim urządzeniu wklej ten sam kod:</p>
+      <input id="sc" placeholder="wklej kod"><p><button onclick="S.syncId=$('#sc').value.trim();save(true);pull();render()">Połącz</button>
+      <button onclick="S.syncId='';save(true);render()">Wyłącz</button></p>
+      <small>Kod działa jak hasło – kto go zna, widzi Twoje ustawienia.</small>`
+  };
+  p.innerHTML = T[tab]();
+}
+
+applyTheme();
+pull().then(() => { overlay(); load(); setInterval(load, 10000); });
+</script>
+</body>
+</html>

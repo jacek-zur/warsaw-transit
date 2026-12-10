@@ -1,0 +1,7 @@
+[build]
+  command = "node scripts/build-gtfs.mjs"
+  publish = "public"
+  functions = "netlify/functions"
+
+[build.environment]
+  NODE_VERSION = "20"
